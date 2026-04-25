@@ -1,314 +1,520 @@
-#include	<stdio.h>
-#include	<stdlib.h>
-#include	<fcntl.h>
-#include	<string.h>
+#define _POSIX_C_SOURCE 200809L
 
-/* defines */
-#define	BLOCK		(4096*8)
-#define	PER_LINE	20
+#include <stdio.h>
+#include <stdlib.h>
+#include <fcntl.h>
+#include <string.h>
+#include <ctype.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <ncurses.h>
 
-#define	AS_HEX	0
-#define	AS_CHAR	1
+#define BLOCK      (4096 * 8)
+#define ROW_BYTES  16
 
-/* global variables */
-char				*filename;
-unsigned int	original_size;
-int				display_mode;
+/* Column layout (zero-indexed):
+ *  0-7   : offset + 2 spaces  "000000  "
+ *  8-56  : hex bytes (16 × "HH " + 1 mid-gap after byte 7)
+ *  57    : left bar  ACS_VLINE
+ *  58-73 : ascii chars
+ *  74    : right bar ACS_VLINE
+ *
+ *  hex_x(n) = 8 + n*3 + (n>=8 ? 1 : 0)
+ */
+#define ASCII_SEP_L  57
+#define ASCII_START  58
+#define ASCII_SEP_R  74
 
-void	log(char *s)
+#define PANEL_HEX   0
+#define PANEL_ASCII 1
+
+typedef struct {
+    unsigned int  cursor;
+    unsigned int  top;
+    int           panel;
+    int           nibble;       /* 0=high nibble, 1=low (hex panel) */
+    int           dirty;
+    int           quit_confirm;
+    unsigned char find_pat[256];
+    int           find_len;
+} State;
+
+static char         *filename;
+static unsigned int  original_size;
+
+/* ── layout ─────────────────────────────────────────────────────── */
+
+static int hex_x(int col)
 {
-	printf("%s\n", s);
+    return 8 + col * 3 + (col >= 8 ? 1 : 0);
 }
 
-void	fatal(char *s)
+static int view_rows(void)
 {
-	log(s);
-	exit(1);
+    return LINES - 4;
 }
 
-void	view(char *buffer, unsigned int size)
-{
-	int				line;
-	int				i;
-	unsigned int	offset = 0;
+/* ── scrolling ──────────────────────────────────────────────────── */
 
-	for (line = 0; offset < size; line++)
-	{
-		printf("%5.5d ", line * PER_LINE);
-		for (i = 0; i < PER_LINE && offset < size; ++i)
-		{
-			if (display_mode == AS_HEX)
-				printf("%02.2x ", (unsigned char)buffer[offset]);
-			else if (display_mode == AS_CHAR)
-            {
-				if (isprint(buffer[offset]))
-                	printf("%c ", (unsigned char)buffer[offset]);
-                else
-                	printf("* ");
+static void scroll_to_cursor(State *st)
+{
+    int          rows     = view_rows();
+    unsigned int cur_line = st->cursor / ROW_BYTES;
+    unsigned int top_line = st->top    / ROW_BYTES;
+
+    if (cur_line < top_line)
+        st->top = cur_line * ROW_BYTES;
+    else if (cur_line >= top_line + (unsigned int)rows)
+        st->top = (cur_line - (unsigned int)rows + 1) * ROW_BYTES;
+}
+
+static void clamp_cursor(State *st, unsigned int used)
+{
+    if (used == 0)
+        st->cursor = 0;
+    else if (st->cursor >= used)
+        st->cursor = used - 1;
+    scroll_to_cursor(st);
+}
+
+/* ── i/o ────────────────────────────────────────────────────────── */
+
+static int save_to(char *buf, unsigned int used, const char *path)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return 0;
+    int ok = ((unsigned int)write(fd, buf, used) == used);
+    (void)close(fd);
+    return ok;
+}
+
+/* ── find ───────────────────────────────────────────────────────── */
+
+static int find_next(char *buf, unsigned int used, State *st, unsigned int from)
+{
+    if (st->find_len <= 0) return -1;
+    for (unsigned int i = from; i + (unsigned int)st->find_len <= used; i++)
+        if (memcmp(buf + i, st->find_pat, (size_t)st->find_len) == 0)
+            return (int)i;
+    return -1;
+}
+
+/* ── status-bar prompt ──────────────────────────────────────────── */
+
+static int status_prompt(const char *prompt, char *out, int outmax)
+{
+    int plen = (int)strlen(prompt);
+    int len  = 0;
+    out[0]   = '\0';
+
+    curs_set(1);
+    move(LINES - 1, 0);
+    clrtoeol();
+    printw("%s", prompt);
+    refresh();
+
+    for (;;) {
+        int ch = getch();
+        if (ch == '\n' || ch == '\r') {
+            out[len] = '\0';
+            curs_set(0);
+            return len;
+        }
+        if (ch == 27) { curs_set(0); return -1; }
+        if ((ch == KEY_BACKSPACE || ch == 127) && len > 0) {
+            len--;
+            out[len] = '\0';
+            move(LINES - 1, plen + len);
+            addch(' ');
+            move(LINES - 1, plen + len);
+        } else if (ch >= 32 && ch < 127 && len < outmax - 1) {
+            out[len++] = (char)ch;
+            out[len]   = '\0';
+            addch((chtype)ch);
+        }
+        refresh();
+    }
+}
+
+/* ── find helpers ───────────────────────────────────────────────── */
+
+static void parse_find_pattern(State *st, char *tmp)
+{
+    st->find_len = 0;
+    char *tok = strtok(tmp, " ");
+    while (tok && st->find_len < 256) {
+        st->find_pat[st->find_len++] = (unsigned char)strtoul(tok, NULL, 16);
+        tok = strtok(NULL, " ");
+    }
+}
+
+static void show_not_found(void)
+{
+    mvprintw(LINES - 1, 0, " Not found. (press any key)");
+    clrtoeol();
+    refresh();
+    getch();
+}
+
+static void do_find(char *buf, unsigned int used, State *st, char *tmp)
+{
+    if (status_prompt("Find (hex bytes, e.g. ff 0a): ", tmp, 512) > 0)
+        parse_find_pattern(st, tmp);
+    if (st->find_len > 0) {
+        int found = find_next(buf, used, st, st->cursor);
+        if (found >= 0) { st->cursor = (unsigned int)found; st->nibble = 0; scroll_to_cursor(st); }
+        else show_not_found();
+    }
+}
+
+static void do_find_next(char *buf, unsigned int used, State *st)
+{
+    int found = find_next(buf, used, st, st->cursor + 1);
+    if (found >= 0) { st->cursor = (unsigned int)found; st->nibble = 0; scroll_to_cursor(st); }
+    else show_not_found();
+}
+
+static void do_goto(State *st, unsigned int used, char *tmp)
+{
+    if (status_prompt("Go to offset (0x… or decimal): ", tmp, 512) > 0) {
+        unsigned long off = (tmp[0]=='0' && (tmp[1]=='x'||tmp[1]=='X'))
+            ? strtoul(tmp, NULL, 16) : strtoul(tmp, NULL, 10);
+        if (off < used) { st->cursor = (unsigned int)off; st->nibble = 0; scroll_to_cursor(st); }
+    }
+}
+
+/* ── render ─────────────────────────────────────────────────────── */
+
+static const char HEX_CHARS[] = "0123456789abcdef";
+
+static void render(State *st, char *buf, unsigned int used)
+{
+    int rows = view_rows();
+
+    /* header */
+    attron(A_BOLD);
+    mvprintw(0, 0, " hexfriend — %s%s", filename, st->dirty ? " [*]" : "");
+    attroff(A_BOLD);
+    {
+        char sz[32];
+        snprintf(sz, sizeof(sz), " %u bytes ", used);
+        mvprintw(0, COLS - (int)strlen(sz), "%s", sz);
+    }
+    clrtoeol();
+
+    /* separators */
+    mvhline(1,         0, ACS_HLINE, COLS);
+    mvhline(LINES - 2, 0, ACS_HLINE, COLS);
+
+    /* hex / ascii rows */
+    for (int row = 0; row < rows; row++) {
+        unsigned int row_start = st->top + (unsigned int)(row * ROW_BYTES);
+        move(row + 2, 0);
+        clrtoeol();
+        if (row_start >= used) continue;
+
+        printw("%06x  ", row_start);
+
+        for (int col = 0; col < ROW_BYTES; col++) {
+            unsigned int off = row_start + (unsigned int)col;
+            move(row + 2, hex_x(col));
+
+            if (off >= used) {
+                addch(' '); addch(' '); addch(' ');
+            } else {
+                unsigned char byte    = (unsigned char)buf[off];
+                int           is_cur  = (off == st->cursor);
+                int           hex_act = is_cur && st->panel == PANEL_HEX;
+                int           hex_dim = is_cur && st->panel == PANEL_ASCII;
+
+                if (hex_act && st->nibble == 0) attron(A_REVERSE);
+                else if (hex_dim)               attron(A_UNDERLINE);
+                addch((chtype)HEX_CHARS[(byte >> 4) & 0xf]);
+                if (hex_act && st->nibble == 0) attroff(A_REVERSE);
+                else if (hex_dim)               attroff(A_UNDERLINE);
+
+                if (hex_act && st->nibble == 1) attron(A_REVERSE);
+                else if (hex_dim)               attron(A_UNDERLINE);
+                addch((chtype)HEX_CHARS[byte & 0xf]);
+                if (hex_act && st->nibble == 1) attroff(A_REVERSE);
+                else if (hex_dim)               attroff(A_UNDERLINE);
+
+                addch(' ');
             }
-			++offset;
-		}
-		printf("\n");
-	}
+            if (col == 7) addch(' '); /* mid-gap */
+        }
+
+        /* ascii panel */
+        move(row + 2, ASCII_SEP_L);
+        addch(ACS_VLINE);
+
+        for (int col = 0; col < ROW_BYTES; col++) {
+            unsigned int off    = row_start + (unsigned int)col;
+            move(row + 2, ASCII_START + col);
+            if (off >= used) { addch(' '); continue; }
+
+            unsigned char byte    = (unsigned char)buf[off];
+            int           is_cur  = (off == st->cursor);
+            int           asc_act = is_cur && st->panel == PANEL_ASCII;
+            int           asc_dim = is_cur && st->panel == PANEL_HEX;
+            chtype        glyph   = isprint(byte) ? (chtype)byte : (chtype)'.';
+
+            if (asc_act)      attron(A_REVERSE);
+            else if (asc_dim) attron(A_UNDERLINE);
+            addch(glyph);
+            if (asc_act)      attroff(A_REVERSE);
+            else if (asc_dim) attroff(A_UNDERLINE);
+        }
+
+        move(row + 2, ASCII_SEP_R);
+        addch(ACS_VLINE);
+    }
+
+    /* status / hint bar */
+    if (!st->quit_confirm) {
+        const char *hint = (st->panel == PANEL_HEX)
+            ? "af:edit  i:ins  x:del  /:find  n:next  g:goto  s:save  S:as  tab  q:quit"
+            : "type:edit  del:del  ^F:find  ^N:next  ^G:goto  ^S:save  tab  ^Q:quit";
+        mvprintw(LINES - 1, 0, " %s \xe2\x94\x82 0x%06x \xe2\x94\x82 %s",
+            st->panel == PANEL_HEX ? "HEX" : "ASC", st->cursor, hint);
+        clrtoeol();
+    }
+
+    refresh();
 }
-void	command(char **buffer, unsigned int *used, unsigned int *size)
+
+/* ── tui main loop ──────────────────────────────────────────────── */
+
+static void tui(char **pbuf, unsigned int *used, unsigned int *size)
 {
-	int	selection;
-	char	s[256];
+    State st  = {0};
+    char  tmp[512];
 
-	int	fd;
+    initscr();
+    noecho();
+    cbreak();
+    keypad(stdscr, TRUE);
+    curs_set(0);
 
-	int	window;
-	int	offset;
-	int	start;
-	int	number;
+    for (;;) {
+        render(&st, *pbuf, *used);
+        int ch = getch();
 
-	for (;;)
-	{
-		printf("\n");
-		printf("\n");
-		printf("File:\t%s\n", filename);
-		printf("Start:\t%d\n", original_size);
-		printf("Now:\t%d\n", *used);
-		printf("\n");
-		printf("Enter action:\n");
-		printf("\n");
-		printf("1. View entire file\n");
-		printf("2. Set window size\n");
-		printf("3. View segment\n");
-		printf("4. Insert data\n");
-		printf("5. Remove data\n");
-		printf("6. Change data\n");
-		printf("7. Create new file\n");
-		printf("8. Toggle display mode\n");
-		printf("9. Quit\n");
+        /* quit-confirm: any key except repeat-quit cancels */
+        if (st.quit_confirm) {
+            if (ch == 'q' || ch == 'Q' || ch == ('q' & 0x1f)) break;
+            st.quit_confirm = 0;
+            continue;
+        }
 
-		printf("\n\nSelect:\t");
-		gets(s);
+        /* ── navigation: both panels ── */
+        if (ch == KEY_LEFT) {
+            if (st.panel == PANEL_HEX && st.nibble == 1) { st.nibble = 0; }
+            else { st.nibble = 0; if (st.cursor > 0) st.cursor--; }
+            scroll_to_cursor(&st); continue;
+        }
+        if (ch == KEY_RIGHT) {
+            if (st.panel == PANEL_HEX && st.nibble == 0) { st.nibble = 1; }
+            else { st.nibble = 0; if (*used > 0 && st.cursor + 1 < *used) st.cursor++; }
+            scroll_to_cursor(&st); continue;
+        }
+        if (ch == KEY_UP) {
+            st.nibble = 0;
+            if (st.cursor >= (unsigned int)ROW_BYTES) st.cursor -= (unsigned int)ROW_BYTES;
+            scroll_to_cursor(&st); continue;
+        }
+        if (ch == KEY_DOWN) {
+            st.nibble = 0;
+            if (*used > 0 && st.cursor + ROW_BYTES < *used) st.cursor += ROW_BYTES;
+            else if (*used > 0) st.cursor = *used - 1;
+            scroll_to_cursor(&st); continue;
+        }
+        if (ch == KEY_PPAGE) {
+            st.nibble = 0;
+            unsigned int step = (unsigned int)(view_rows() * ROW_BYTES);
+            st.cursor = (st.cursor >= step) ? st.cursor - step : 0;
+            scroll_to_cursor(&st); continue;
+        }
+        if (ch == KEY_NPAGE) {
+            st.nibble = 0;
+            unsigned int step = (unsigned int)(view_rows() * ROW_BYTES);
+            if (*used > 0 && st.cursor + step < *used) st.cursor += step;
+            else if (*used > 0) st.cursor = *used - 1;
+            scroll_to_cursor(&st); continue;
+        }
+        if (ch == KEY_HOME) { st.cursor = 0; st.top = 0; st.nibble = 0; continue; }
+        if (ch == KEY_END)  {
+            if (*used > 0) st.cursor = *used - 1;
+            st.nibble = 0; scroll_to_cursor(&st); continue;
+        }
+        if (ch == '\t') {
+            st.panel = (st.panel == PANEL_HEX) ? PANEL_ASCII : PANEL_HEX;
+            st.nibble = 0; continue;
+        }
 
-		selection = atoi(s);
+        /* ── hex panel ── */
+        if (st.panel == PANEL_HEX) {
+            if (ch == 'q' || ch == 'Q') {
+                if (st.dirty) {
+                    mvprintw(LINES-1, 0, " Unsaved changes — press q again to quit.");
+                    clrtoeol(); refresh(); st.quit_confirm = 1;
+                } else break;
 
-		switch(selection)
-		{
-		case 1:
-			view(*buffer, *used);
-			break;
+            } else if (ch == 's') {
+                if (save_to(*pbuf, *used, filename)) st.dirty = 0;
 
-		case 2:
-			printf("\n\nWindow:\t");
-			gets(s);
-			if (atoi(s) > PER_LINE)
-			{
-				printf("\n\nWindow size cannot exceed %d.\n\n", PER_LINE);
-				break;
-			}
-			window = atoi(s);
-			printf("\nWindow set to %d\n\n", window);
-			break;
+            } else if (ch == 'S') {
+                if (status_prompt("Save as: ", tmp, sizeof(tmp)) > 0 && tmp[0])
+                    save_to(*pbuf, *used, tmp);
 
-		case 3:
-			printf("\n\nOffset:\t");
-			gets(s);
-			if (atoi(s) > *used)
-			{
-				printf("\n\nFile size of %d exceeded\n\n", *used);
-				break;
-			}
-			start = offset = atoi(s);
-			printf("\n");
-			printf("%5.5d ", offset);
-			for (; offset < *used && ((offset - start) < window); ++offset)
-				if (display_mode == AS_HEX)
-					printf("%02.2x ", (unsigned char)(*buffer)[offset]);
-				else if (display_mode == AS_CHAR)
-                {
-                    if (isprint((*buffer)[offset]))
-						printf("%c ", (unsigned char)(*buffer)[offset]);
-                    else
-                    	printf("* ");
+            } else if (ch == 'i') {
+                if (*used >= *size) {
+                    *size += BLOCK;
+                    *pbuf  = realloc(*pbuf, *size);
+                    if (!*pbuf) { endwin(); exit(1); }
                 }
-			printf("\n");
-			break;
+                memmove(*pbuf + st.cursor + 1, *pbuf + st.cursor, *used - st.cursor);
+                (*pbuf)[st.cursor] = 0;
+                (*used)++;
+                st.dirty = 1;
 
-		case 4:
-			/* get and check offset to start */
-			printf("\n\nOffset:\t");
-			gets(s);
-			if (atoi(s) > *used)
-			{
-				printf("\n\nFile size of %d exceeded\n\n", *used);
-				break;
-			}
-			offset = atoi(s);
+            } else if (ch == 'x' || ch == KEY_DC) {
+                if (*used > 0) {
+                    memmove(*pbuf + st.cursor, *pbuf + st.cursor + 1, *used - st.cursor - 1);
+                    (*used)--;
+                    clamp_cursor(&st, *used);
+                    st.dirty = 1;
+                }
 
-			/* do the deed */
-			for (;;)
-			{
-				/* get the new value */
-				printf("Data:\t");
-				gets(s);
-				if (*s == 'q' || *s == 'Q')
-					break;
+            } else if (ch == '/') {
+                do_find(*pbuf, *used, &st, tmp);
 
-				/* need a bigger buffer? */
-				if (*used >= *size)
-				{
-					*size += BLOCK;
-					*buffer = realloc(*buffer, *size);
-					if (*buffer == NULL)
-						fatal("Out of memory");
-				}
+            } else if (ch == 'n') {
+                do_find_next(*pbuf, *used, &st);
 
-				/* shuffle insert and adapt - the usual */
-				memmove(&((*buffer)[offset + 1]), &((*buffer)[offset]), *used - offset);
-				(*buffer)[offset] = (unsigned char)atoi(s);
-				(*used)++;
-				offset++;
-			}
-			break;
+            } else if (ch == 'g') {
+                do_goto(&st, *used, tmp);
 
-		case 5:
-			/* get and check offset to start */
-			printf("\n\nOffset:\t");
-			gets(s);
-			if (atoi(s) > *used)
-			{
-				printf("\n\nFile size of %d exceeded\n\n", *used);
-				break;
-			}
-			offset = atoi(s);
+            } else if (ch == 'G') {
+                if (*used > 0) st.cursor = *used - 1;
+                st.nibble = 0; scroll_to_cursor(&st);
 
-			/* how many? */
-			printf("Bytes:\t");
-			gets(s);
-			number = atoi(s);
+            } else {
+                int digit = -1;
+                if      (ch >= '0' && ch <= '9') digit = ch - '0';
+                else if (ch >= 'a' && ch <= 'f') digit = ch - 'a' + 10;
+                else if (ch >= 'A' && ch <= 'F') digit = ch - 'A' + 10;
 
-			/* adjust */
-			if ((offset + number) > *used)
-				number = *used - offset;
+                if (digit >= 0 && *used > 0) {
+                    unsigned char *b = (unsigned char *)(*pbuf + st.cursor);
+                    if (st.nibble == 0) {
+                        *b = (unsigned char)((*b & 0x0f) | ((unsigned)digit << 4));
+                        st.nibble = 1;
+                    } else {
+                        *b = (unsigned char)((*b & 0xf0) | (unsigned)digit);
+                        st.nibble = 0;
+                        if (st.cursor + 1 < *used) st.cursor++;
+                        scroll_to_cursor(&st);
+                    }
+                    st.dirty = 1;
+                }
+            }
 
-			/* do the deed */
-			memmove(&((*buffer)[offset]), &((*buffer)[offset + number]), *used - (offset + number));
-			*used -= number;
+        /* ── ascii panel ── */
+        } else {
+            if (ch == ('q' & 0x1f)) {   /* Ctrl-Q */
+                if (st.dirty) {
+                    mvprintw(LINES-1, 0, " Unsaved changes — press Ctrl-Q again to quit.");
+                    clrtoeol(); refresh(); st.quit_confirm = 1;
+                } else break;
 
-			break;
+            } else if (ch == ('s' & 0x1f)) {   /* Ctrl-S */
+                if (save_to(*pbuf, *used, filename)) st.dirty = 0;
 
-		case 6:
-			/* get and check offset to start */
-			printf("\n\nOffset:\t");
-			gets(s);
-			if (atoi(s) > *used)
-			{
-				printf("\n\nFile size of %d exceeded\n\n", *used);
-				break;
-			}
-			offset = atoi(s);
+            } else if (ch == ('f' & 0x1f)) {   /* Ctrl-F */
+                do_find(*pbuf, *used, &st, tmp);
 
-			/* do the deed */
-			for (;;)
-			{
-				/* get the new value */
-				printf("Data:\t");
-				gets(s);
-				if (*s == 'q' || *s == 'Q')
-					break;
+            } else if (ch == ('n' & 0x1f)) {   /* Ctrl-N */
+                do_find_next(*pbuf, *used, &st);
 
-				/* just overwrite - the delicate way */
-				(*buffer)[offset] = (unsigned char)atoi(s);
-				offset++;
+            } else if (ch == ('g' & 0x1f)) {   /* Ctrl-G */
+                do_goto(&st, *used, tmp);
 
-				/* no more */
-				if (offset >= *used)
-					break;
-			}
-			break;
+            } else if (ch == KEY_DC || ch == 127) {
+                if (*used > 0) {
+                    memmove(*pbuf + st.cursor, *pbuf + st.cursor + 1, *used - st.cursor - 1);
+                    (*used)--;
+                    clamp_cursor(&st, *used);
+                    st.dirty = 1;
+                }
 
-		case 7:
-			printf("\n\nFile:\t");
-			gets(s);
+            } else if (ch >= 32 && ch < 127 && *used > 0) {
+                (*pbuf)[st.cursor] = (char)ch;
+                if (st.cursor + 1 < *used) st.cursor++;
+                scroll_to_cursor(&st);
+                st.dirty = 1;
+            }
+        }
+    }
 
-			    fd = open(s, O_WRONLY | O_CREAT | O_TRUNC);
-			if (fd < 0)
-			{
-				log("Failed on open()");
-				break;
-			}
-
-			number = write(fd, *buffer, *used);
-			if (number != *used)
-				log("Failed on write()");
-
-			(void)close(fd);
-
-			break;
-
-		case 8:
-			switch (display_mode)
-			{
-			case AS_HEX:
-				display_mode = AS_CHAR;
-				break;
-
-			case AS_CHAR:
-			default:
-				display_mode = AS_HEX;
-				break;
-			}
-
-			printf("Display mode: %s.\n",
-				display_mode == AS_CHAR ? "character" : "hex");
-
-			break;
-
-		case 9:
-			return;
-
-		case 0:
-		default:
-			printf("Invalid selection\n");
-			break;
-		}
-
-	}
+    endwin();
 }
 
-main()
+/* ── main ───────────────────────────────────────────────────────── */
+
+static void fatal(const char *s)
 {
-	char	s[256];
-	int	fd;
+    fprintf(stderr, "%s\n", s);
+    exit(1);
+}
 
-	char				*buffer;
-	unsigned int	size;
-	unsigned int	used;
+int main(int argc, char *argv[])
+{
+    char         s[256];
+    int          fd;
+    char        *buffer;
+    unsigned int size;
+    unsigned int used;
+    ssize_t      n;
 
-	printf("Enter file name: ");
-	gets(s);
+    if (argc > 1) {
+        strncpy(s, argv[1], sizeof(s) - 1);
+        s[sizeof(s) - 1] = '\0';
+    } else {
+        printf("File: ");
+        if (fgets(s, sizeof(s), stdin) == NULL) fatal("No input.");
+        s[strcspn(s, "\n")] = '\0';
+    }
 
-	fd = open(s, O_RDONLY);
-	if (fd == -1)
-		fatal("Could not open file");
+    fd = open(s, O_RDONLY);
+    if (fd == -1) fatal("Could not open file.");
 
-	display_mode = AS_HEX;
-	used = 0;
-	size = BLOCK;
-	buffer = malloc(size);
-	if (buffer == NULL)
-		fatal("Out of memory");
+    size   = BLOCK;
+    used   = 0;
+    buffer = malloc(size);
+    if (!buffer) fatal("Out of memory.");
 
-	used = read(fd, buffer, size);
-	if (used == size)
-		log("Read file OK - large - processing first chunk only.");
-	else if (used > 0)
-		log("Read file OK.");
-	else if (used == 0)
-		log("File empty.");
-	else if (used == -1)
-		fatal("Failed on read().");
+    for (;;) {
+        if (used == size) {
+            size  += BLOCK;
+            buffer = realloc(buffer, size);
+            if (!buffer) fatal("Out of memory.");
+        }
+        n = read(fd, buffer + used, size - used);
+        if (n <= 0) break;
+        used += (unsigned int)n;
+    }
+    (void)close(fd);
 
-	filename = strdup(s);
-	original_size = used;
+    if (n < 0) fatal("Failed on read().");
+    if (used == 0) fatal("File is empty.");
 
-	(void)command(&buffer, &used, &size);
+    filename      = strdup(s);
+    original_size = used;
 
-	return;
+    tui(&buffer, &used, &size);
+
+    free(buffer);
+    free(filename);
+    return 0;
 }
