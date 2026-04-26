@@ -9,7 +9,11 @@ view, navigate, and edit bytes directly, then save the result.
 make
 ```
 
-Requires ncurses (present on macOS by default).
+Requires ncurses. On macOS it is present by default. On Linux:
+
+```sh
+sudo apt-get install libncurses-dev
+```
 
 ## Usage
 
