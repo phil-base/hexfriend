@@ -11,13 +11,14 @@
 
 #define BLOCK      (4096 * 8)
 #define ROW_BYTES  16
+#define UNDO_MAX   4096
 
 /* Column layout (zero-indexed):
- *  0-7   : offset + 2 spaces  "000000  "
+ *  0-7   : "000000  "
  *  8-56  : hex bytes (16 × "HH " + 1 mid-gap after byte 7)
- *  57    : left bar  ACS_VLINE
+ *  57    : ACS_VLINE
  *  58-73 : ascii chars
- *  74    : right bar ACS_VLINE
+ *  74    : ACS_VLINE
  *
  *  hex_x(n) = 8 + n*3 + (n>=8 ? 1 : 0)
  */
@@ -28,6 +29,14 @@
 #define PANEL_HEX   0
 #define PANEL_ASCII 1
 
+typedef enum { UNDO_EDIT, UNDO_INSERT, UNDO_DELETE } UndoKind;
+
+typedef struct {
+    UndoKind      kind;
+    unsigned int  offset;
+    unsigned char val;
+} UndoEntry;
+
 typedef struct {
     unsigned int  cursor;
     unsigned int  top;
@@ -37,6 +46,9 @@ typedef struct {
     int           quit_confirm;
     unsigned char find_pat[256];
     int           find_len;
+    UndoEntry     undo[UNDO_MAX];
+    int           undo_top;
+    int           undo_saved;   /* undo_top at last save */
 } State;
 
 static char         *filename;
@@ -44,15 +56,8 @@ static unsigned int  original_size;
 
 /* ── layout ─────────────────────────────────────────────────────── */
 
-static int hex_x(int col)
-{
-    return 8 + col * 3 + (col >= 8 ? 1 : 0);
-}
-
-static int view_rows(void)
-{
-    return LINES - 4;
-}
+static int hex_x(int col)    { return 8 + col * 3 + (col >= 8 ? 1 : 0); }
+static int view_rows(void)   { return LINES > 4 ? LINES - 4 : 1; }
 
 /* ── scrolling ──────────────────────────────────────────────────── */
 
@@ -70,10 +75,8 @@ static void scroll_to_cursor(State *st)
 
 static void clamp_cursor(State *st, unsigned int used)
 {
-    if (used == 0)
-        st->cursor = 0;
-    else if (st->cursor >= used)
-        st->cursor = used - 1;
+    if (used == 0) st->cursor = 0;
+    else if (st->cursor >= used) st->cursor = used - 1;
     scroll_to_cursor(st);
 }
 
@@ -99,6 +102,63 @@ static int find_next(char *buf, unsigned int used, State *st, unsigned int from)
     return -1;
 }
 
+/* ── undo ───────────────────────────────────────────────────────── */
+
+static void undo_push(State *st, UndoKind kind, unsigned int offset, unsigned char val)
+{
+    if (st->undo_top >= UNDO_MAX) return;
+    st->undo[st->undo_top].kind   = kind;
+    st->undo[st->undo_top].offset = offset;
+    st->undo[st->undo_top].val    = val;
+    st->undo_top++;
+}
+
+static void do_undo(State *st, char **pbuf, unsigned int *used, unsigned int *size)
+{
+    if (st->undo_top == 0) {
+        mvprintw(LINES - 1, 0, " Nothing to undo. (press any key)");
+        clrtoeol(); refresh(); getch();
+        return;
+    }
+
+    UndoEntry e = st->undo[--st->undo_top];
+
+    switch (e.kind) {
+    case UNDO_EDIT:
+        if (e.offset < *used)
+            (*pbuf)[e.offset] = (char)e.val;
+        st->cursor = e.offset;
+        scroll_to_cursor(st);
+        break;
+
+    case UNDO_INSERT:
+        if (e.offset < *used) {
+            memmove(*pbuf + e.offset, *pbuf + e.offset + 1, *used - e.offset - 1);
+            (*used)--;
+        }
+        clamp_cursor(st, *used);
+        break;
+
+    case UNDO_DELETE:
+        if (*used >= *size) {
+            *size += BLOCK;
+            *pbuf  = realloc(*pbuf, *size);
+            if (!*pbuf) { endwin(); exit(1); }
+        }
+        if (e.offset <= *used) {
+            memmove(*pbuf + e.offset + 1, *pbuf + e.offset, *used - e.offset);
+            (*pbuf)[e.offset] = (char)e.val;
+            (*used)++;
+            st->cursor = e.offset;
+            scroll_to_cursor(st);
+        }
+        break;
+    }
+
+    st->nibble = 0;
+    st->dirty  = (st->undo_top != st->undo_saved);
+}
+
 /* ── status-bar prompt ──────────────────────────────────────────── */
 
 static int status_prompt(const char *prompt, char *out, int outmax)
@@ -115,12 +175,8 @@ static int status_prompt(const char *prompt, char *out, int outmax)
 
     for (;;) {
         int ch = getch();
-        if (ch == '\n' || ch == '\r') {
-            out[len] = '\0';
-            curs_set(0);
-            return len;
-        }
-        if (ch == 27) { curs_set(0); return -1; }
+        if (ch == '\n' || ch == '\r') { out[len] = '\0'; curs_set(0); return len; }
+        if (ch == 27)                 { curs_set(0); return -1; }
         if ((ch == KEY_BACKSPACE || ch == 127) && len > 0) {
             len--;
             out[len] = '\0';
@@ -136,7 +192,7 @@ static int status_prompt(const char *prompt, char *out, int outmax)
     }
 }
 
-/* ── find helpers ───────────────────────────────────────────────── */
+/* ── find / goto helpers ────────────────────────────────────────── */
 
 static void parse_find_pattern(State *st, char *tmp)
 {
@@ -151,9 +207,7 @@ static void parse_find_pattern(State *st, char *tmp)
 static void show_not_found(void)
 {
     mvprintw(LINES - 1, 0, " Not found. (press any key)");
-    clrtoeol();
-    refresh();
-    getch();
+    clrtoeol(); refresh(); getch();
 }
 
 static void do_find(char *buf, unsigned int used, State *st, char *tmp)
@@ -177,9 +231,55 @@ static void do_find_next(char *buf, unsigned int used, State *st)
 static void do_goto(State *st, unsigned int used, char *tmp)
 {
     if (status_prompt("Go to offset (0x… or decimal): ", tmp, 512) > 0) {
-        unsigned long off = (tmp[0]=='0' && (tmp[1]=='x'||tmp[1]=='X'))
+        unsigned long off = (tmp[0] == '0' && (tmp[1] == 'x' || tmp[1] == 'X'))
             ? strtoul(tmp, NULL, 16) : strtoul(tmp, NULL, 10);
-        if (off < used) { st->cursor = (unsigned int)off; st->nibble = 0; scroll_to_cursor(st); }
+        if (used == 0 || off < used) {
+            st->cursor = (unsigned int)off;
+            st->nibble = 0;
+            scroll_to_cursor(st);
+        }
+    }
+}
+
+/* ── save helpers ───────────────────────────────────────────────── */
+
+static void save_commit(State *st, const char *path)
+{
+    /* called after a successful save: update filename and dirty state */
+    if (path != filename) {
+        free(filename);
+        filename = strdup(path);
+    }
+    st->dirty      = 0;
+    st->undo_saved = st->undo_top;
+}
+
+static void do_save(State *st, char **pbuf, unsigned int *used)
+{
+    char tmp[512];
+    const char *path = filename;
+
+    if (!path || !path[0]) {
+        if (status_prompt("Save as: ", tmp, sizeof(tmp)) <= 0 || !tmp[0]) return;
+        path = tmp;
+    }
+    if (save_to(*pbuf, *used, path))
+        save_commit(st, path);
+    else {
+        mvprintw(LINES - 1, 0, " Save failed. (press any key)");
+        clrtoeol(); refresh(); getch();
+    }
+}
+
+static void do_save_as(State *st, char **pbuf, unsigned int *used)
+{
+    char tmp[512];
+    if (status_prompt("Save as: ", tmp, sizeof(tmp)) <= 0 || !tmp[0]) return;
+    if (save_to(*pbuf, *used, tmp))
+        save_commit(st, tmp);
+    else {
+        mvprintw(LINES - 1, 0, " Save failed. (press any key)");
+        clrtoeol(); refresh(); getch();
     }
 }
 
@@ -193,7 +293,8 @@ static void render(State *st, char *buf, unsigned int used)
 
     /* header */
     attron(A_BOLD);
-    mvprintw(0, 0, " hexfriend — %s%s", filename, st->dirty ? " [*]" : "");
+    mvprintw(0, 0, " hexfriend \xe2\x80\x94 %s%s",
+        filename ? filename : "(new)", st->dirty ? " [*]" : "");
     attroff(A_BOLD);
     {
         char sz[32];
@@ -247,7 +348,6 @@ static void render(State *st, char *buf, unsigned int used)
         /* ascii panel */
         move(row + 2, ASCII_SEP_L);
         addch(ACS_VLINE);
-
         for (int col = 0; col < ROW_BYTES; col++) {
             unsigned int off    = row_start + (unsigned int)col;
             move(row + 2, ASCII_START + col);
@@ -265,16 +365,15 @@ static void render(State *st, char *buf, unsigned int used)
             if (asc_act)      attroff(A_REVERSE);
             else if (asc_dim) attroff(A_UNDERLINE);
         }
-
         move(row + 2, ASCII_SEP_R);
         addch(ACS_VLINE);
     }
 
-    /* status / hint bar */
+    /* status bar */
     if (!st->quit_confirm) {
         const char *hint = (st->panel == PANEL_HEX)
-            ? "af:edit  i:ins  x:del  /:find  n:next  g:goto  s:save  S:as  tab  q:quit"
-            : "type:edit  del:del  ^F:find  ^N:next  ^G:goto  ^S:save  tab  ^Q:quit";
+            ? "af:edit  i:ins  x:del  u:undo  /:find  n:next  g:goto  s:save  S:as  tab  q:quit"
+            : "type:edit  del:del  ^Z:undo  ^F:find  ^N:next  ^G:goto  ^S:save  tab  ^Q:quit";
         mvprintw(LINES - 1, 0, " %s \xe2\x94\x82 0x%06x \xe2\x94\x82 %s",
             st->panel == PANEL_HEX ? "HEX" : "ASC", st->cursor, hint);
         clrtoeol();
@@ -299,6 +398,13 @@ static void tui(char **pbuf, unsigned int *used, unsigned int *size)
     for (;;) {
         render(&st, *pbuf, *used);
         int ch = getch();
+
+        /* terminal resize */
+        if (ch == KEY_RESIZE) {
+            clear();
+            scroll_to_cursor(&st);
+            continue;
+        }
 
         /* quit-confirm: any key except repeat-quit cancels */
         if (st.quit_confirm) {
@@ -354,6 +460,7 @@ static void tui(char **pbuf, unsigned int *used, unsigned int *size)
 
         /* ── hex panel ── */
         if (st.panel == PANEL_HEX) {
+
             if (ch == 'q' || ch == 'Q') {
                 if (st.dirty) {
                     mvprintw(LINES-1, 0, " Unsaved changes — press q again to quit.");
@@ -361,11 +468,13 @@ static void tui(char **pbuf, unsigned int *used, unsigned int *size)
                 } else break;
 
             } else if (ch == 's') {
-                if (save_to(*pbuf, *used, filename)) st.dirty = 0;
+                do_save(&st, pbuf, used);
 
             } else if (ch == 'S') {
-                if (status_prompt("Save as: ", tmp, sizeof(tmp)) > 0 && tmp[0])
-                    save_to(*pbuf, *used, tmp);
+                do_save_as(&st, pbuf, used);
+
+            } else if (ch == 'u') {
+                do_undo(&st, pbuf, used, size);
 
             } else if (ch == 'i') {
                 if (*used >= *size) {
@@ -373,6 +482,7 @@ static void tui(char **pbuf, unsigned int *used, unsigned int *size)
                     *pbuf  = realloc(*pbuf, *size);
                     if (!*pbuf) { endwin(); exit(1); }
                 }
+                undo_push(&st, UNDO_INSERT, st.cursor, 0);
                 memmove(*pbuf + st.cursor + 1, *pbuf + st.cursor, *used - st.cursor);
                 (*pbuf)[st.cursor] = 0;
                 (*used)++;
@@ -380,6 +490,7 @@ static void tui(char **pbuf, unsigned int *used, unsigned int *size)
 
             } else if (ch == 'x' || ch == KEY_DC) {
                 if (*used > 0) {
+                    undo_push(&st, UNDO_DELETE, st.cursor, (unsigned char)(*pbuf)[st.cursor]);
                     memmove(*pbuf + st.cursor, *pbuf + st.cursor + 1, *used - st.cursor - 1);
                     (*used)--;
                     clamp_cursor(&st, *used);
@@ -408,6 +519,7 @@ static void tui(char **pbuf, unsigned int *used, unsigned int *size)
                 if (digit >= 0 && *used > 0) {
                     unsigned char *b = (unsigned char *)(*pbuf + st.cursor);
                     if (st.nibble == 0) {
+                        undo_push(&st, UNDO_EDIT, st.cursor, *b);
                         *b = (unsigned char)((*b & 0x0f) | ((unsigned)digit << 4));
                         st.nibble = 1;
                     } else {
@@ -422,26 +534,31 @@ static void tui(char **pbuf, unsigned int *used, unsigned int *size)
 
         /* ── ascii panel ── */
         } else {
-            if (ch == ('q' & 0x1f)) {   /* Ctrl-Q */
+
+            if (ch == ('q' & 0x1f)) {               /* Ctrl-Q */
                 if (st.dirty) {
                     mvprintw(LINES-1, 0, " Unsaved changes — press Ctrl-Q again to quit.");
                     clrtoeol(); refresh(); st.quit_confirm = 1;
                 } else break;
 
-            } else if (ch == ('s' & 0x1f)) {   /* Ctrl-S */
-                if (save_to(*pbuf, *used, filename)) st.dirty = 0;
+            } else if (ch == ('s' & 0x1f)) {         /* Ctrl-S */
+                do_save(&st, pbuf, used);
 
-            } else if (ch == ('f' & 0x1f)) {   /* Ctrl-F */
+            } else if (ch == ('z' & 0x1f)) {         /* Ctrl-Z */
+                do_undo(&st, pbuf, used, size);
+
+            } else if (ch == ('f' & 0x1f)) {         /* Ctrl-F */
                 do_find(*pbuf, *used, &st, tmp);
 
-            } else if (ch == ('n' & 0x1f)) {   /* Ctrl-N */
+            } else if (ch == ('n' & 0x1f)) {         /* Ctrl-N */
                 do_find_next(*pbuf, *used, &st);
 
-            } else if (ch == ('g' & 0x1f)) {   /* Ctrl-G */
+            } else if (ch == ('g' & 0x1f)) {         /* Ctrl-G */
                 do_goto(&st, *used, tmp);
 
             } else if (ch == KEY_DC || ch == 127) {
                 if (*used > 0) {
+                    undo_push(&st, UNDO_DELETE, st.cursor, (unsigned char)(*pbuf)[st.cursor]);
                     memmove(*pbuf + st.cursor, *pbuf + st.cursor + 1, *used - st.cursor - 1);
                     (*used)--;
                     clamp_cursor(&st, *used);
@@ -449,6 +566,7 @@ static void tui(char **pbuf, unsigned int *used, unsigned int *size)
                 }
 
             } else if (ch >= 32 && ch < 127 && *used > 0) {
+                undo_push(&st, UNDO_EDIT, st.cursor, (unsigned char)(*pbuf)[st.cursor]);
                 (*pbuf)[st.cursor] = (char)ch;
                 if (st.cursor + 1 < *used) st.cursor++;
                 scroll_to_cursor(&st);
@@ -475,42 +593,49 @@ int main(int argc, char *argv[])
     char        *buffer;
     unsigned int size;
     unsigned int used;
-    ssize_t      n;
-
-    if (argc > 1) {
-        strncpy(s, argv[1], sizeof(s) - 1);
-        s[sizeof(s) - 1] = '\0';
-    } else {
-        printf("File: ");
-        if (fgets(s, sizeof(s), stdin) == NULL) fatal("No input.");
-        s[strcspn(s, "\n")] = '\0';
-    }
-
-    fd = open(s, O_RDONLY);
-    if (fd == -1) fatal("Could not open file.");
+    ssize_t      n = 0;
+    int          new_file = 0;
 
     size   = BLOCK;
     used   = 0;
     buffer = malloc(size);
     if (!buffer) fatal("Out of memory.");
 
-    for (;;) {
-        if (used == size) {
-            size  += BLOCK;
-            buffer = realloc(buffer, size);
-            if (!buffer) fatal("Out of memory.");
-        }
-        n = read(fd, buffer + used, size - used);
-        if (n <= 0) break;
-        used += (unsigned int)n;
+    if (argc > 1) {
+        strncpy(s, argv[1], sizeof(s) - 1);
+        s[sizeof(s) - 1] = '\0';
+        new_file = (strcmp(s, "--new") == 0 || strcmp(s, "-n") == 0);
+    } else {
+        printf("File (Enter for new): ");
+        if (fgets(s, sizeof(s), stdin) == NULL) fatal("No input.");
+        s[strcspn(s, "\n")] = '\0';
+        new_file = (s[0] == '\0');
     }
-    (void)close(fd);
 
-    if (n < 0) fatal("Failed on read().");
-    if (used == 0) fatal("File is empty.");
+    if (new_file) {
+        filename      = NULL;
+        original_size = 0;
+    } else {
+        fd = open(s, O_RDONLY);
+        if (fd == -1) fatal("Could not open file.");
 
-    filename      = strdup(s);
-    original_size = used;
+        for (;;) {
+            if (used == size) {
+                size  += BLOCK;
+                buffer = realloc(buffer, size);
+                if (!buffer) fatal("Out of memory.");
+            }
+            n = read(fd, buffer + used, size - used);
+            if (n <= 0) break;
+            used += (unsigned int)n;
+        }
+        (void)close(fd);
+
+        if (n < 0) fatal("Failed on read().");
+
+        filename      = strdup(s);
+        original_size = used;
+    }
 
     tui(&buffer, &used, &size);
 
