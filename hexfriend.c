@@ -46,13 +46,13 @@ typedef struct {
     int           quit_confirm;
     unsigned char find_pat[256];
     int           find_len;
+    char          notice[64];   /* one-shot status bar message, cleared after render */
     UndoEntry     undo[UNDO_MAX];
     int           undo_top;
     int           undo_saved;   /* undo_top at last save */
 } State;
 
-static char         *filename;
-static unsigned int  original_size;
+static char *filename;
 
 /* ── layout ─────────────────────────────────────────────────────── */
 
@@ -216,6 +216,10 @@ static void do_find(char *buf, unsigned int used, State *st, char *tmp)
         parse_find_pattern(st, tmp);
     if (st->find_len > 0) {
         int found = find_next(buf, used, st, st->cursor);
+        if (found < 0 && st->cursor > 0) {
+            found = find_next(buf, used, st, 0);
+            if (found >= 0) strcpy(st->notice, "(wrapped)");
+        }
         if (found >= 0) { st->cursor = (unsigned int)found; st->nibble = 0; scroll_to_cursor(st); }
         else show_not_found();
     }
@@ -224,6 +228,10 @@ static void do_find(char *buf, unsigned int used, State *st, char *tmp)
 static void do_find_next(char *buf, unsigned int used, State *st)
 {
     int found = find_next(buf, used, st, st->cursor + 1);
+    if (found < 0) {
+        found = find_next(buf, used, st, 0);
+        if (found >= 0) strcpy(st->notice, "(wrapped)");
+    }
     if (found >= 0) { st->cursor = (unsigned int)found; st->nibble = 0; scroll_to_cursor(st); }
     else show_not_found();
 }
@@ -374,9 +382,13 @@ static void render(State *st, char *buf, unsigned int used)
         const char *hint = (st->panel == PANEL_HEX)
             ? "af:edit  i:ins  x:del  u:undo  /:find  n:next  g:goto  s:save  S:as  tab  q:quit"
             : "type:edit  del:del  ^Z:undo  ^F:find  ^N:next  ^G:goto  ^S:save  tab  ^Q:quit";
-        mvprintw(LINES - 1, 0, " %s \xe2\x94\x82 0x%06x \xe2\x94\x82 %s",
+        mvprintw(LINES - 1, 0, " %s | 0x%06x | %s",
             st->panel == PANEL_HEX ? "HEX" : "ASC", st->cursor, hint);
         clrtoeol();
+        if (st->notice[0]) {
+            mvprintw(LINES - 1, COLS - (int)strlen(st->notice) - 1, "%s", st->notice);
+            st->notice[0] = '\0';
+        }
     }
 
     refresh();
@@ -613,8 +625,7 @@ int main(int argc, char *argv[])
     }
 
     if (new_file) {
-        filename      = NULL;
-        original_size = 0;
+        filename = NULL;
     } else {
         fd = open(s, O_RDONLY);
         if (fd == -1) fatal("Could not open file.");
@@ -633,8 +644,7 @@ int main(int argc, char *argv[])
 
         if (n < 0) fatal("Failed on read().");
 
-        filename      = strdup(s);
-        original_size = used;
+        filename = strdup(s);
     }
 
     tui(&buffer, &used, &size);
